@@ -2,6 +2,8 @@
 #include "script_formatter.h"
 #include <limits.h>
 
+#define MSXX_FAKE_VARIENT_OFFSET 0x6f
+
 void parser_cond(FILE* restrict esetFile, Script_Formatter* restrict sf)
 {
 	// TODO
@@ -12,6 +14,7 @@ void parser_cond(FILE* restrict esetFile, Script_Formatter* restrict sf)
 	int16_t ps = -1;
 	uint8_t stack[UCHAR_MAX], c;
 	int ci; // 用于区分0xff与EOF
+	bool firstNum = true;
 	memset(stack, 0, UCHAR_MAX);
 
 	while (true) {
@@ -22,23 +25,28 @@ void parser_cond(FILE* restrict esetFile, Script_Formatter* restrict sf)
 		c = (uint8_t)ci;
 
 		if (c == 0xa0) {
-			if (ps >= 0) {
+			if (ps >= 0 and firstNum) {
 				fprintf(sf->outFile, "num(0x%x)", stack[ps]);
 			}
 			break;
 		}
 
-		if (c < 0x99) {
+		if (c < 0x99) { // 纯数或变量，则压入
 			ps += 1;
 			stack[ps] = c;
 		} else if (0x99 <= c and c <= 0xa1) {
-			if (ps < 1) {
-				fprintf(sf->outFile, "num(0x%x)", stack[0]);
-			} else {
-				uint8_t c1 = stack[ps], c2 = stack[ps - 1];
+			if (firstNum) {
+				uint8_t c2 = stack[ps], c1 = stack[ps - 1];
 				ps -= 2;
 
-				fprintf(sf->outFile, "(num(0x%x) operator(0x%x) num(0x%x))", c1, c2, c);
+				fprintf(sf->outFile, "(num(0x%x) operator(0x%x) num(0x%x))", c1, c, c2);
+
+				firstNum = false;
+			} else {
+				uint8_t c2 = stack[ps];
+				ps -= 1;
+
+				fprintf(sf->outFile, " opeartor(0x%x) num(0x%x)", c, c2);
 			}
 		}
 	}
@@ -59,6 +67,7 @@ void parser_unit(FILE* restrict esetFile, Script_Formatter* restrict sf)
 
 void parser_core(FILE* restrict esetFile, Script_Formatter* restrict sf)
 {
+	// TODO: 各种语句参数struct化
 	off_t sentenceStartOffset = ftell(esetFile);
 
 	uint8_t opCode, size;
@@ -71,6 +80,18 @@ void parser_core(FILE* restrict esetFile, Script_Formatter* restrict sf)
 		fread(&gate, sizeof(uint16_t), 1, esetFile);
 		Script_Formatter_printf(sf, "gate(0x%x)\n", gate);
 
+		if (size == 6) {
+			uint16_t bodyLen;
+			fread(&bodyLen, sizeof(uint16_t), 1, esetFile);
+
+			Script_Formatter_printf(sf, "{\n");
+			Script_Formatter_indent_add(sf, 1);
+			while (ftell(esetFile) < sentenceStartOffset + bodyLen) {
+				parser_core(esetFile, sf);
+			}
+			Script_Formatter_indent_add(sf, -1);
+			Script_Formatter_printf(sf, "}\n");
+		}
 		break;
 	}
 	case 0x01: {
@@ -109,6 +130,9 @@ void parser_core(FILE* restrict esetFile, Script_Formatter* restrict sf)
 
 		Script_Formatter_printf(sf, "if_not(");
 		parser_cond(esetFile, sf);
+
+		fseek(esetFile, sentenceStartOffset + size, 0);
+
 		fputs(")\n", sf->outFile);
 
 		// Script_Formatter_printf(&sf,"{");
@@ -278,11 +302,58 @@ void parser_main(FILE* restrict esetFile, FILE* restrict outFile)
 
 	uint16_t varientOffset;
 	fread(&varientOffset, sizeof(uint16_t), 1, esetFile);
-	Script_Formatter_printf(&sf, "varientOffset(0x%x)\n", varientOffset);
+	// Script_Formatter_printf(&sf, "varientOffset(0x%x)\n", varientOffset);
 
 	uint8_t opCode_peek;
-	while ((opCode_peek = fgetc(esetFile)) != 0xff) {
-		ungetc(opCode_peek, esetFile);
-		parser_core(esetFile, &sf);
+	// main
+
+	if (varientOffset == MSXX_FAKE_VARIENT_OFFSET) {
+		Script_Formatter_printf(&sf, "main()\n");
+		Script_Formatter_printf(&sf, "{\n");
+		Script_Formatter_indent_add(&sf, 1);
+
+		while ((opCode_peek = fgetc(esetFile)) != 0xff) {
+			ungetc(opCode_peek, esetFile);
+			parser_core(esetFile, &sf);
+		}
+
+		Script_Formatter_indent_add(&sf, -1);
+		Script_Formatter_printf(&sf, "}\n");
+	} else {
+		if (varientOffset != 0) { // 如果varientOffset是0，则此eset无main部分
+			Script_Formatter_printf(&sf, "main()\n");
+			Script_Formatter_printf(&sf, "{\n");
+			Script_Formatter_indent_add(&sf, 1);
+
+			while (ftell(esetFile) < sizeof(uint16_t) + (off_t)varientOffset) {
+				parser_core(esetFile, &sf);
+			}
+
+			Script_Formatter_indent_add(&sf, -1);
+			Script_Formatter_printf(&sf, "}\n");
+		}
+	}
+	printf("eset当前位置：0x%lx\n", ftell(esetFile));
+
+	// varient
+
+	if (varientOffset != MSXX_FAKE_VARIENT_OFFSET) {
+		printf("根据varientOffset = 0x%x != 0x%x，判定此eset存在变体区\n", varientOffset, MSXX_FAKE_VARIENT_OFFSET);
+
+		fseek(esetFile, sizeof(uint16_t) + varientOffset, 0);
+
+		Script_Formatter_printf(&sf, "varient()\n");
+		Script_Formatter_printf(&sf, "{\n");
+		Script_Formatter_indent_add(&sf, 1);
+
+		while ((opCode_peek = fgetc(esetFile)) != 0xff) {
+			ungetc(opCode_peek, esetFile);
+			parser_core(esetFile, &sf);
+		}
+
+		Script_Formatter_indent_add(&sf, -1);
+		Script_Formatter_printf(&sf, "}\n");
+
+		printf("eset当前位置：0x%lx\n", ftell(esetFile));
 	}
 }
